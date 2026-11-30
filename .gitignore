@@ -4,3 +4,5 @@ __pycache__/
 .env
 devices_dump.json
 *.log
+flutter_app/.dart_tool/
+flutter_app/build/

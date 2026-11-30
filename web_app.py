@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from datetime import datetime
 from typing import Any
 
@@ -236,15 +237,12 @@ async def handle_state(_req: web.Request) -> web.Response:
     )
 
 
-async def handle_control(req: web.Request) -> web.Response:
-    if not MQTT_CLIENT or not STATE["mqtt_connected"]:
-        return web.json_response({"ok": False, "error": "MQTT chưa kết nối"}, status=503)
-
-    body = await req.json()
+def _publish_ac_patch(patch: dict[str, int]) -> dict[str, Any]:
+    """Update AC state from *patch*, encrypt, and publish to MQTT."""
     ac = STATE["ac"]
     for k in ("power", "temp", "mode", "fan", "swingv"):
-        if k in body:
-            ac[k] = int(body[k])
+        if k in patch:
+            ac[k] = int(patch[k])
     ac["temp"] = max(ac["temp_min"], min(ac["temp_max"], ac["temp"]))
 
     cmd = {
@@ -263,7 +261,89 @@ async def handle_control(req: web.Request) -> web.Response:
     raw_bytes = _encrypt(payload_str, ac["key"], ac["iv"], ac["root_id"])
     res = MQTT_CLIENT.publish(ac["topicsub"], raw_bytes, qos=0)
     _add_log(f"TX: {payload_str} (rc={res.rc})")
-    return web.json_response({"ok": res.rc == 0, "cmd": cmd})
+    return {"ok": res.rc == 0, "cmd": cmd}
+
+
+def parse_vietnamese_voice(text: str, ac: dict[str, Any]) -> dict[str, int]:
+    """Parse natural Vietnamese voice command into an AC control patch."""
+    s = " ".join(text.lower().strip().split())
+    patch: dict[str, int] = {}
+
+    if any(w in s for w in ("tắt đảo gió", "dừng đảo gió", "ngừng đảo gió", "tắt vẫy")):
+        patch["swingv"] = 0
+    elif any(w in s for w in ("đảo gió", "vẫy gió", "bật vẫy")):
+        patch["swingv"] = 15
+
+    if "tắt" in s and "đảo gió" not in s and "vẫy" not in s:
+        patch["power"] = 0
+    elif any(w in s for w in ("bật", "mở")):
+        patch["power"] = 1
+
+    # Mode detection
+    if any(w in s for w in ("làm lạnh", "làm mát", "cool")):
+        patch["mode"] = 2
+    elif any(w in s for w in ("hút ẩm", "khô", "dry")):
+        patch["mode"] = 1
+    elif any(w in s for w in ("chỉ quạt", "quạt gió")):
+        patch["mode"] = 4
+    elif any(w in s for w in ("sưởi", "làm ấm", "heat")):
+        patch["mode"] = 8
+    elif "tự động" in s and "quạt" not in s:
+        patch["mode"] = 10
+
+    # Fan speed detection
+    if any(w in s for w in ("quạt mạnh", "gió mạnh", "quạt cao", "gió to", "high")):
+        patch["fan"] = 2
+    elif any(w in s for w in ("quạt vừa", "gió vừa", "trung bình", "med")):
+        patch["fan"] = 3
+    elif any(w in s for w in ("quạt nhỏ", "quạt nhẹ", "gió nhẹ", "quạt thấp", "min")):
+        patch["fan"] = 4
+    elif "quạt tự động" in s or "gió tự động" in s:
+        patch["fan"] = 1
+
+    # Explicit temperature (e.g., "24 độ", "nhiệt độ 25", "đặt 22")
+    m = re.search(r"(\d{2})\s*(?:độ|do|c)?", s)
+    if m:
+        val = int(m.group(1))
+        if ac["temp_min"] <= val <= ac["temp_max"]:
+            patch["temp"] = val
+            patch.setdefault("power", 1)
+    elif any(w in s for w in ("tăng", "nóng quá", "lên")):
+        patch["temp"] = min(ac["temp_max"], ac["temp"] + 1)
+        patch.setdefault("power", 1)
+    elif any(w in s for w in ("giảm", "lạnh quá", "mát hơn", "xuống")):
+        patch["temp"] = max(ac["temp_min"], ac["temp"] - 1)
+        patch.setdefault("power", 1)
+
+    if patch and "power" not in patch:
+        patch["power"] = 1
+    return patch
+
+
+async def handle_control(req: web.Request) -> web.Response:
+    if not MQTT_CLIENT or not STATE["mqtt_connected"]:
+        return web.json_response({"ok": False, "error": "MQTT chưa kết nối"}, status=503)
+    body = await req.json()
+    patch = {k: int(body[k]) for k in ("power", "temp", "mode", "fan", "swingv") if k in body}
+    return web.json_response(_publish_ac_patch(patch))
+
+
+async def handle_voice_text(req: web.Request) -> web.Response:
+    if not MQTT_CLIENT or not STATE["mqtt_connected"]:
+        return web.json_response({"ok": False, "error": "MQTT chưa kết nối"}, status=503)
+    body = await req.json()
+    text = str(body.get("text", "")).strip()
+    if not text:
+        return web.json_response({"ok": False, "error": "Chưa có nội dung giọng nói"}, status=400)
+    patch = parse_vietnamese_voice(text, STATE["ac"])
+    if not patch:
+        _add_log(f"VOICE (ignored): {text}")
+        return web.json_response({"ok": False, "text": text, "error": "Không nhận diện được lệnh điều hòa"})
+    _add_log(f"VOICE: \"{text}\" -> {patch}")
+    result = _publish_ac_patch(patch)
+    result["text"] = text
+    result["patch"] = patch
+    return web.json_response(result)
 
 
 HTML_PAGE = """<!doctype html>
@@ -785,6 +865,7 @@ def main() -> None:
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/state", handle_state)
     app.router.add_post("/api/control", handle_control)
+    app.router.add_post("/api/voice-text", handle_voice_text)
     web.run_app(app, host="0.0.0.0", port=PORT)
 
 
