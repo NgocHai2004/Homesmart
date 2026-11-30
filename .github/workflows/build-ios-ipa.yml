@@ -1,0 +1,31 @@
+name: Build Flutter iOS IPA (Unsigned)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'flutter_app/**'
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+      - name: Generate iOS wrapper & build unsigned IPA
+        working-directory: flutter_app
+        run: |
+          flutter create --platforms=ios .
+          flutter pub get
+          flutter build ios --release --no-codesign
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r hunonic-ir-ios-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hunonic-ir-ios-ipa
+          path: flutter_app/hunonic-ir-ios-unsigned.ipa
